@@ -1,4 +1,4 @@
-2026-11-28T23:24:19Z
+2026-11-29T23:44:05Z
 days=90 min_ndet=4 sigma_max=2.4477 rising=false recheck_stars=false reset_state=false
 scan step: success
-PARTIAL SCAN (time budget): photometry: 9854 of 16463 unfinished
+PARTIAL SCAN (time budget): photometry: 9713 of 16410 unfinished
