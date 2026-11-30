@@ -48,6 +48,8 @@ import os
 import sys
 import json
 import time
+import re
+import datetime
 import threading
 import collections
 import contextlib
@@ -152,6 +154,15 @@ CVNOVA_PROB = 0.3
 GAIA_MATCH_RADIUS_ARCSEC = 2.0
 GAIA_PM_SIG_THRESH = 5.0
 GAIA_PLX_SIG_THRESH = 5.0
+# Star / variable flags that need no catalogue (see star_flags). The GUI lists flagged objects in their
+# own "Likely Stellar / Variable" bin unless they have an AGN match; nothing is removed from the CSV.
+STAR_NEG_MIN = 3               # >= this many significant NEGATIVE g/r differences ...
+STAR_NEG_FRAC = 0.15           # ... AND they are at least this fraction of all significant g/r points: a variable star (or bad reference)
+STAR_BRIGHT_MAG = 15.0         # a nuclear transient brighter than this (difference mag) does not exist
+STAR_COLOR_FLOOR = -1.0        # thermal emission cannot be bluer than g-r ~ -0.6; applied only when m < STAR_COLOR_MAXMAG
+STAR_COLOR_MAXMAG = 19.0       # ... so that noisy faint colours are not read as unphysical
+STAR_OLD_NAME = False          # if True, a ZTF name from an earlier year than firstmjd counts as a star flag. OFF: an old name alone
+                               # (often one spurious early alert) must never push a currently flaring object out of the main list
 GAIA_PROXIMITY_ARCSEC = 1.0    # reject transients within this of a (bright) Gaia star
 GAIA_PROXIMITY_MAXMAG = 19.0   # ...only if that Gaia source is at least this bright (Gmag)
 XMATCH_EMPTY_SUSPECT = 100     # a bulk X-Match request this big that returns NO row is a glitch, not a result
@@ -339,16 +350,175 @@ _GAIA_SLOTS = threading.BoundedSemaphore(3)
 _GAIA_RETRY_BASE = 3.0
 
 
+class GaiaArchiveDown(RuntimeError):
+    """The ESA Gaia archive is down (maintenance, or repeated hard failures); no more calls this run."""
+
+
+_GAIA_STATE = {"down": None, "fails": 0, "esa_ok": None, "dl_fails": 0, "dl_down": None}
+# down: reason string once the breaker has tripped; esa_ok: result of the self-test (None = not run yet);
+# dl_*: the same breaker for the Data Lab Gaia fallback
+_GAIA_LOCK = threading.Lock()
+_GAIA_DOWN_SIGNS = ("down for maintenance", "preparations for dr4", "temporarily unavailable",
+                    "service unavailable")
+GAIA_ESA_TABLE = "gaiadr3.gaia_source"
+_GAIA_HARD_FAILS = 3                                # consecutive calls that fail on every attempt (not rate limits)
+
+
+def _gaia_reset():
+    with _GAIA_LOCK:
+        _GAIA_STATE.update(down=None, fails=0, esa_ok=None, dl_fails=0, dl_down=None)
+
+
+def _gaia_trip(why):
+    with _GAIA_LOCK:
+        first = _GAIA_STATE["down"] is None
+        if first:
+            _GAIA_STATE["down"] = why
+    if first:
+        _stage(f"   !! Gaia Science Archive is unavailable ({why}): per-object star and AGN checks are skipped for the "
+               f"rest of this run. Candidates stay in the list, marked unchecked, and are checked on a later run")
+
+
 def _gaia_call(fn, tries=2):
+    if _GAIA_STATE["down"]:
+        raise GaiaArchiveDown(_GAIA_STATE["down"])
     for k in range(tries):
         with _GAIA_SLOTS:
+            if _GAIA_STATE["down"]:
+                raise GaiaArchiveDown(_GAIA_STATE["down"])
             try:
-                return fn()
+                out = fn()
+                _GAIA_STATE["fails"] = 0
+                return out
+            except GaiaArchiveDown:
+                raise
             except Exception as exc:
+                msg = str(exc).lower()
+                limited = _is_rate_limit_error(exc)
+                if not limited and any(sg in msg for sg in _GAIA_DOWN_SIGNS):
+                    _gaia_trip("down for maintenance (DR4 preparations)" if "maintenance" in msg else "service unavailable")
+                    raise GaiaArchiveDown(_GAIA_STATE["down"]) from None
                 if k == tries - 1:
+                    if not limited:                         # a call that failed on every attempt (rate limits are not "down")
+                        with _GAIA_LOCK:
+                            _GAIA_STATE["fails"] += 1
+                            hard = _GAIA_STATE["fails"] >= _GAIA_HARD_FAILS
+                        if hard:
+                            _gaia_trip(f"{_GAIA_STATE['fails']} calls in a row failed on every attempt")
                     raise
-                wait = _GAIA_RETRY_BASE * (2 ** k) * (5 if _is_rate_limit_error(exc) else 1)
+                wait = _GAIA_RETRY_BASE * (2 ** k) * (5 if limited else 1)
         time.sleep(wait)
+
+
+
+_GAIA_CANARY = (270.9, -30.0, 10.0)                 # Galactic-bulge field: always thousands of Gaia sources per square arcmin
+_CANARY_LOCK = threading.Lock()
+_DL_HARD_FAILS = 5
+
+
+def _esa_selftest():
+    """One ESA cone search on a dense field, which MUST return sources. The archive has been seen to answer a
+    query with an empty table instead of an error; an empty answer is then indistinguishable from 'no Gaia source
+    here', so every candidate would be waved through as non-stellar. Returns (ok, why)."""
+    ra, dec, rad = _GAIA_CANARY
+    try:
+        r = _gaia_call(lambda: Gaia.cone_search_async(SkyCoord(ra=ra * u.deg, dec=dec * u.deg), radius=rad * u.arcsec,
+                                                      table_name=GAIA_ESA_TABLE).get_results())
+    except GaiaArchiveDown:
+        return False, _GAIA_STATE["down"] or "archive down"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {str(exc)[:120]}"
+    if r is None or len(r) == 0:
+        return False, "it returned no sources for a field with thousands"
+    return True, ""
+
+
+def _esa_usable(retest=False):
+    """True if the ESA archive may be used for per-object star / AGN checks this run (self-test passed). The test
+    runs once, lazily; retest=True runs it again (e.g. after a long batch) and keeps the newer answer."""
+    if _GAIA_STATE["down"]:
+        return False
+    if _GAIA_STATE["esa_ok"] is not None and not retest:
+        return bool(_GAIA_STATE["esa_ok"])
+    with _CANARY_LOCK:
+        if _GAIA_STATE["esa_ok"] is not None and not retest:
+            return bool(_GAIA_STATE["esa_ok"])
+        was = _GAIA_STATE["esa_ok"]
+        ok, why = _esa_selftest()
+        _GAIA_STATE["esa_ok"] = ok
+        if not ok and was is not False:
+            _stage(f"   !! ESA Gaia archive failed its self-test ({why}); its answers are not trusted this run -- "
+                   f"star checks use Data Lab's Gaia DR3 instead, and the AGN check is skipped")
+        return ok
+
+
+def _gaia_verdict(pmra, pmdec, pmra_e, pmdec_e, plx, plx_e, gmag, sep_arcsec):
+    """The star rule shared by every Gaia route: significant proper motion or parallax, or a bright source <= 1\"."""
+    pm_sig = _pm_significance(pmra, pmdec, pmra_e, pmdec_e)
+    plx_sig = abs(plx / plx_e) if (np.isfinite(plx) and np.isfinite(plx_e) and plx_e > 0) else np.nan
+    near = (sep_arcsec <= GAIA_PROXIMITY_ARCSEC and (not np.isfinite(gmag) or gmag <= GAIA_PROXIMITY_MAXMAG))
+    is_star = ((np.isfinite(pm_sig) and pm_sig > GAIA_PM_SIG_THRESH) or
+               (np.isfinite(plx_sig) and plx_sig > GAIA_PLX_SIG_THRESH) or near)
+    return bool(is_star), {"gaia_match": True,
+                           "gaia_sep_arcsec": float(sep_arcsec) if np.isfinite(sep_arcsec) else None,
+                           "gaia_gmag": float(gmag) if np.isfinite(gmag) else None,
+                           "pm_sig": float(pm_sig) if np.isfinite(pm_sig) else None,
+                           "plx_sig": float(plx_sig) if np.isfinite(plx_sig) else None}
+
+
+def gaia_star_datalab(ra, dec, radius_arcsec=GAIA_MATCH_RADIUS_ARCSEC):
+    """Star check against Gaia DR3 as hosted by NOIRLab Data Lab (same verdict rule as the ESA route).
+    Raises RuntimeError if the service fails; a clean empty answer is (False, {"gaia_match": False})."""
+    if _LS is None or not hasattr(_LS, "gaia_cone"):
+        raise RuntimeError("ls_reference.py (with gaia_cone) is not available")
+    df = _LS.gaia_cone(ra, dec, radius_arcsec)
+    if df is None or len(df) == 0:
+        return False, {"gaia_match": False, "gaia_via": "datalab"}
+    dra = (pd.to_numeric(df["ra"], errors="coerce").to_numpy(float) - ra) * np.cos(np.deg2rad(dec))
+    ddec = pd.to_numeric(df["dec"], errors="coerce").to_numpy(float) - dec
+    sep = np.hypot(dra, ddec) * 3600.0
+    k = int(np.nanargmin(sep)) if np.isfinite(sep).any() else 0
+    row = df.iloc[k]
+
+    def val(c):
+        try:
+            return float(row[c])
+        except Exception:
+            return np.nan
+
+    is_star, info = _gaia_verdict(val("pmra"), val("pmdec"), val("pmra_error"), val("pmdec_error"),
+                                  val("parallax"), val("parallax_error"), val("phot_g_mean_mag"),
+                                  float(sep[k]) if np.isfinite(sep[k]) else np.inf)
+    info["gaia_via"] = "datalab"
+    return is_star, info
+
+
+def star_check_one(ra, dec):
+    """Per-object Gaia star check that survives an unreliable archive: the ESA archive if its self-test passes and
+    the call works, otherwise Data Lab's Gaia DR3. Returns (is_star, info); info["gaia_via"] says which answered.
+    (False, {"gaia_query_failed": True}) = could not be checked (kept, retried on a later run)."""
+    if not (np.isfinite(ra) and np.isfinite(dec)):
+        return False, {}
+    if _esa_usable():
+        s, info = is_gaia_star(ra, dec)
+        if not info.get("gaia_query_failed"):
+            info["gaia_via"] = "esa"
+            return s, info
+    if _GAIA_STATE["dl_down"]:
+        return False, {"gaia_query_failed": True}
+    try:
+        s, info = gaia_star_datalab(ra, dec)
+        _GAIA_STATE["dl_fails"] = 0
+        return s, info
+    except Exception as exc:
+        with _GAIA_LOCK:
+            _GAIA_STATE["dl_fails"] += 1
+            trip = _GAIA_STATE["dl_fails"] >= _DL_HARD_FAILS and _GAIA_STATE["dl_down"] is None
+            if trip:
+                _GAIA_STATE["dl_down"] = str(exc)[:120]
+        if trip:
+            _stage(f"   !! Data Lab Gaia is unavailable too ({str(exc)[:120]}): remaining candidates stay unchecked this run")
+        return False, {"gaia_query_failed": True, "gaia_via": "datalab"}
 
 
 def _get_client():
@@ -564,7 +734,17 @@ def get_difference_photometry(oid, client, use_forced=True, debug_forced=False, 
     dec0 = float(np.median(dec_all[pos_ok])) if pos_ok.any() else np.nan
 
     per_band = {FID_G: [[], [], []], FID_R: [[], [], []]}   # mjd, mag, err
-    counts = {"alert_g": 0, "alert_r": 0, "alert_i": 0, "forced_gr": 0, "negative_gr": 0}
+    counts = {"alert_g": 0, "alert_r": 0, "alert_i": 0, "forced_gr": 0, "negative_gr": 0, "positive_gr": 0,
+              "ps1_sgscore": None, "ps1_dist": None}
+    if "sgscore1" in det.columns:                       # PS1 star/galaxy score the alert stream attaches (0 = galaxy, 1 = star)
+        sg = pd.to_numeric(det["sgscore1"], errors="coerce").to_numpy(float)
+        dp = (pd.to_numeric(det["distpsnr1"], errors="coerce").to_numpy(float)
+              if "distpsnr1" in det.columns else np.full(len(sg), np.nan))
+        ok = np.isfinite(sg) & (sg >= 0) & (sg <= 1)
+        if ok.any():
+            counts["ps1_sgscore"] = round(float(np.median(sg[ok])), 3)
+            if np.isfinite(dp[ok]).any():
+                counts["ps1_dist"] = round(float(np.nanmedian(dp[ok])), 2)
 
     def _add(mjd, fid, mag, err, max_err=None, sign=None):
         mjd = np.asarray(mjd, dtype=float)
@@ -576,7 +756,9 @@ def get_difference_photometry(oid, client, use_forced=True, debug_forced=False, 
         for f in (FID_G, FID_R):
             base = ((fid == f) & np.isfinite(mjd) & np.isfinite(mag)
                     & np.isfinite(err) & (err > 0))
-            counts["negative_gr"] += int((base & ~pos).sum())      # dropped: source fainter than the reference
+            # dropped: source fainter than the reference. Forced points count only when significant (e_mag <= max_err),
+            # so noise around zero is never read as "variability".
+            counts["negative_gr"] += int((base & ~pos & ((err <= max_err) if max_err is not None else True)).sum())
             base &= pos
             n_finite += int(base.sum())
             sel = (base & (err <= max_err)) if max_err is not None else base
@@ -584,6 +766,7 @@ def get_difference_photometry(oid, client, use_forced=True, debug_forced=False, 
             per_band[f][1].extend(mag[sel])
             per_band[f][2].extend(err[sel])
             n_kept += int(sel.sum())
+        counts["positive_gr"] += n_kept
         return n_kept, n_finite
 
     _add(det["mjd"], det["fid"], det["magpsf"], det["sigmapsf"],
@@ -707,7 +890,8 @@ def screen_photometry(oid, client, use_forced=True, debug_forced=False):
            "n_matched_epochs": len(epochs), "_bands": bands, "_epochs": epochs,
            "n_alert_g": bands["counts"]["alert_g"], "n_alert_r": bands["counts"]["alert_r"],
            "n_alert_i": bands["counts"]["alert_i"], "n_forced_gr": bands["counts"]["forced_gr"],
-           "n_negative_gr": bands["counts"]["negative_gr"],
+           "n_negative_gr": bands["counts"]["negative_gr"], "n_positive_gr": bands["counts"]["positive_gr"],
+           "ps1_sgscore": bands["counts"]["ps1_sgscore"], "ps1_dist": bands["counts"]["ps1_dist"],
            "_ras": ras, "_decs": decs}
     out.update(measure_color(epochs))
     out.update(measure_rise(epochs))
@@ -729,7 +913,8 @@ def is_gaia_star(ra, dec, radius_arcsec=GAIA_MATCH_RADIUS_ARCSEC,
     coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg)
     try:
         with _silence(quiet):
-            r = _gaia_call(lambda: Gaia.cone_search_async(coord, radius=radius_arcsec * u.arcsec).get_results())
+            r = _gaia_call(lambda: Gaia.cone_search_async(coord, radius=radius_arcsec * u.arcsec,
+                                                   table_name=GAIA_ESA_TABLE).get_results())
     except Exception as exc:
         if not quiet:
             print(f"    [Gaia query failed at {ra:.5f},{dec:.5f}: {exc}]")
@@ -1162,9 +1347,13 @@ def gaia_agn_flag(ra, dec, radius_arcsec=GAIA_AGN_MATCH_RADIUS_ARCSEC,
         return None, {}
     adql = _AGN_ADQL.format(ra=float(ra), dec=float(dec),
                             radius_deg=radius_arcsec / 3600.0)
+    if not _esa_usable():                                   # failed its self-test (or is down): answers can't be trusted
+        return None, {"agn_query_failed": True}
     try:
         with _silence(quiet):
             res = _with_retries(lambda: _gaia_call(lambda: Gaia.launch_job(adql).get_results(), tries=1), _tries=2, _quiet=quiet)
+    except GaiaArchiveDown:
+        return None, {"agn_query_failed": True}
     except Exception as exc:
         if not quiet:
             print(f"    [Gaia AGN query failed at {ra:.5f},{dec:.5f}: {exc}]")
@@ -1579,6 +1768,7 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
         return max(max_minutes * (1 - reserve_frac) - used, 0.05)
 
     now_mjd = Time.now().mjd
+    _gaia_reset()                                   # a new run gets a fresh chance at the archive
     state = ScanState.load(state_path, _state_params(use_forced), reset=reset_state)
 
     _stage("Stage 1  recency : querying ALeRCE...")
@@ -1620,8 +1810,12 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
                 flag, _fm, pm, plx = state.gaia[o]
                 star_map[o] = (bool(flag), {"pm_sig": pm, "plx_sig": plx})
         oids = [o for (o, _ra, _dec) in positions if not star_map.get(o, (False, {}))[0]]
+        n_fresh_match = sum(1 for o in fresh if fresh[o][1].get("gaia_match"))
+        n_fresh_fail = sum(1 for o in fresh if fresh[o][1].get("gaia_query_failed"))
         _stage(f"Stage 1b stars   : removed {len(positions) - len(oids)} Gaia stars "
-               f"before photometry; {len(oids)} remain")
+               f"before photometry; {len(oids)} remain"
+               + (f" (of the {len(fresh)} X-matched this run, {n_fresh_match} have a Gaia source within "
+                  f"{GAIA_MATCH_RADIUS_ARCSEC:g}\", {n_fresh_fail} could not be checked)" if fresh else ""))
         default_star = False
     else:
         star_map = {}
@@ -1788,13 +1982,18 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
                       if recheck_stars else f"{len(unchecked)} candidates were not star-checked in bulk")
                    + "; one by one (Gaia archive)...")
             res = _parallel_map(
-                lambda s: is_gaia_star(s["ra"], s["dec"]), unchecked, workers,
+                lambda s: star_check_one(s["ra"], s["dec"]), unchecked, workers,
                 on_error=lambda s, exc: print(f"    [Gaia star check failed for {s['oid']}: {exc}]"),
                 label="gaia-star", budget_min=bud(0.12))
+            esa_still_ok = (not any(i.get("gaia_via") == "esa" for _s, (_st, i) in res)) or _esa_usable(retest=True)
             n_star = n_flipped = n_nomatch = 0
+            via = collections.Counter(i.get("gaia_via") for _s, (_st, i) in res if not i.get("gaia_query_failed"))
             for s, (is_star, info) in res:
                 if info.get("gaia_query_failed"):
                     continue                                   # unknown: kept, retried next run
+                if info.get("gaia_via") == "esa" and not info.get("gaia_match") and not esa_still_ok:
+                    info["gaia_query_failed"] = True           # an EMPTY answer from an archive that has stopped answering properly
+                    continue
                 if recheck_stars:
                     before = state.gaia.get(s["oid"])
                     n_flipped += bool(is_star) and not (before and before[0])
@@ -1810,10 +2009,13 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
                 state.gaia[s["oid"]] = [int(is_star), _clean(s.get("firstmjd")),
                                         rnd(info.get("pm_sig")), rnd(info.get("plx_sig"))]
                 s["is_star"], s["gaia_pm_sig"], s["gaia_plx_sig"] = is_star, info.get("pm_sig"), info.get("plx_sig")
+                s["gaia_via"] = info.get("gaia_via")
                 n_star += bool(is_star)
             finalists = [s for s in finalists if not state.gaia.get(s["oid"], [0])[0]]
+            n_unchecked = len(unchecked) - sum(1 for _s, (_st, i) in res if not i.get("gaia_query_failed"))
             _stage(f"Stage 4b stars  : {n_star} of the {len(unchecked)} are Gaia stars and were removed; "
-                   f"{len(res) - n_star} confirmed non-stellar; {len(unchecked) - len(res)} not checked"
+                   f"{len(unchecked) - n_star - n_unchecked} confirmed non-stellar; {n_unchecked} not checked "
+                   f"(answered by: ESA {via.get('esa', 0)}, Data Lab {via.get('datalab', 0)})"
                    + (f" ({n_flipped} newly rejected by the re-check; {n_nomatch} have no Gaia source "
                       f"within {GAIA_MATCH_RADIUS_ARCSEC:g}\")" if recheck_stars else ""))
 
@@ -1880,17 +2082,58 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
     return finalists
 
 
+def star_flags(row):
+    """Why an object looks like a star / variable rather than a new nuclear transient, from numbers the scan
+    already has (no catalogue, so it works when Gaia is down). Returns short codes, empty = nothing suspicious:
+        neg:N      N significant NEGATIVE g/r differences (>= STAR_NEG_MIN and >= STAR_NEG_FRAC of all significant
+                   g/r points): the source is fainter than the reference about as often as brighter, as a
+                   variable star is; a transient on a galaxy only adds flux
+        bright:M   latest difference magnitude brighter than STAR_BRIGHT_MAG
+        colour:C   g-r bluer than STAR_COLOR_FLOOR while bright enough (< STAR_COLOR_MAXMAG) for a small error
+        old:YYYY   the ZTF name is from an earlier year than firstmjd; only when STAR_OLD_NAME is True (default False)
+    Every cut is a constant at the top of the file. Flagged objects are NOT removed from the CSV; the GUI lists
+    them in their own bin unless they have an AGN match (a real AGN flare can be an old, well-observed object)."""
+    out = []
+
+    def num(k):
+        v = row.get(k)
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return v if np.isfinite(v) else None
+
+    neg, mag, gr, fm = num("n_negative_gr"), num("latest_mag"), num("gr_color"), num("firstmjd")
+    pos = num("n_positive_gr")                    # absent in rows written by older versions: count alone then
+    if neg is not None and neg >= STAR_NEG_MIN and (pos is None or neg / (neg + pos) >= STAR_NEG_FRAC):
+        out.append(f"neg:{int(neg)}")
+    if mag is not None and mag < STAR_BRIGHT_MAG:
+        out.append(f"bright:{mag:.1f}")
+    if gr is not None and mag is not None and gr < STAR_COLOR_FLOOR and mag < STAR_COLOR_MAXMAG:
+        out.append(f"colour:{gr:.2f}")
+    m = re.match(r"ZTF(\d\d)", str(row.get("oid") or ""))
+    if STAR_OLD_NAME and m and fm is not None:
+        first_year = (datetime.datetime(1858, 11, 17) + datetime.timedelta(days=fm)).year
+        if 2000 + int(m.group(1)) < first_year:
+            out.append(f"old:20{m.group(1)}")
+    return out
+
+
 def results_table(finalists):
     # latest_mag = combined g/r *difference-image* magnitude of the latest matched
     # epoch (the review page's "latest epoch brighter than" cut).
     cols = ["oid", "ra", "dec", "firstmjd", "ndet", "n_matched_epochs",
-            "n_alert_g", "n_alert_r", "n_alert_i", "n_forced_gr", "n_negative_gr", "gr_color", "is_blue",
-            "is_rising", "delta_mag", "latest_mag", "is_star", "gaia_pm_sig", "gaia_plx_sig",
+            "n_alert_g", "n_alert_r", "n_alert_i", "n_forced_gr", "n_negative_gr", "n_positive_gr", "gr_color", "is_blue",
+            "is_rising", "delta_mag", "latest_mag", "is_star", "gaia_via", "gaia_pm_sig", "gaia_plx_sig",
             "nuclear_sigma", "nuclear_pvalue", "is_nuclear", "nuclear_ref", "host_type", "host_err", "host_sep",
             "host_unclear", "host_note",
             "gaia_agn", "gaia_agn_grade", "gaia_agn_prob",
-            "gaia_agn_sep_arcsec", "gaia_agn_z"] + SPEC_COLUMNS
-    rows = [{c: s.get(c) for c in cols} for s in finalists]
+            "gaia_agn_sep_arcsec", "gaia_agn_z"] + SPEC_COLUMNS + ["ps1_sgscore", "ps1_dist", "likely_star", "star_flags"]
+    rows = []
+    for s in finalists:
+        flags = star_flags(s)
+        rows.append({c: s.get(c) for c in cols})
+        rows[-1].update(likely_star=bool(flags), star_flags=" ".join(flags))
     df = pd.DataFrame(rows, columns=cols)
     # DESI TARGETIDs are ~4e16 (> 2**53): pandas would turn an int column with
     # blanks into float64 and silently corrupt them. Keep these as nullable ints.
@@ -1922,7 +2165,9 @@ def classify_one(name, client=None, want_plot=False, reject_stars=True, use_forc
         print(f"{name}: fewer than {MIN_EPOCHS} matched g/r epochs; cannot screen.")
         return None
     if reject_stars:
-        s["is_star"], ginfo = is_gaia_star(s["ra"], s["dec"])
+        s["is_star"], ginfo = star_check_one(s["ra"], s["dec"])
+        if ginfo.get("gaia_query_failed"):
+            s["is_star"] = None
         s["gaia_pm_sig"] = ginfo.get("pm_sig"); s["gaia_plx_sig"] = ginfo.get("plx_sig")
         print(f"    Gaia star check: {ginfo if ginfo else 'no position'}")
     else:

@@ -86,6 +86,39 @@ archive check on every candidate about to be published, ignoring the cached verd
 The per-object Gaia archive calls share 3 slots and make 2 attempts (rate-limit responses wait 5x longer between them) (the archive allows 5 parallel jobs per user and rejects beyond its queue). Newly rejected objects are banked as stars and never come back. Nothing else is re-screened. A bulk X-Match request of 100+ objects
 that returns no rows at all is now treated as a failed request (retried later) rather than "no star here".
 
+**When the Gaia archive is down.** Two different Gaia services are used. The bulk star check in Stage 1b goes through CDS X-Match
+(VizieR, independent of ESA). The per-object fallback (Stage 4b, `--recheck-stars`) and the Gaia-AGN annotation (Stage 5) use the ESA
+Gaia Science Archive. If the archive answers "down for maintenance" (as it does during DR4 preparations), or 3 calls in a row fail on
+every attempt, the scan stops calling it for that run (one log line instead of one HTML error page per object) and those
+candidates are published unchecked (`is_star` blank, `gaia_agn` blank; the GUI shows a "Gaia unchecked" badge). They are checked on
+the first run after the archive is back; nothing needs resetting. Stage 1b now also logs how many of the objects it X-matched have a
+Gaia source within 2".
+
+**The ESA archive can also answer wrongly instead of failing** (an empty table, which looks exactly like "no Gaia source
+here"): in Nov 2026, 175 of 183 candidates had `is_star = False` with no proper motion or parallax, which is what that looks like.
+So before any per-object ESA query, the scan runs a **self-test**: one cone search on a dense Galactic-bulge field, which must return
+sources. If it fails, ESA answers are not trusted for the run: the star check goes to **Gaia DR3 on NOIRLab Data Lab**
+(`gaia_dr3.gaia_source`, same rule: pm or parallax > 5 sigma, or a G <= 19 source within 1"; needs `ls_reference.py`, so commit it)
+and the Gaia-AGN query is skipped. The self-test is repeated after the batch, and if it fails then, ESA's "no match" answers from that batch
+are discarded rather than banked. If Data Lab fails too (5 failures in a row) the candidates stay unchecked. The CSV column `gaia_via` says
+which service answered (`esa` / `datalab`). `python ls_reference.py --smoke-gaia` tests the Data Lab route; `python inspect_object.py <ZTF name>`
+shows the self-test and both routes for one object. Verdicts banked wrongly before this change are repaired by one `recheck_stars` run.
+
+**Star / variable flags (no catalogue needed).** `likely_star` and `star_flags` in the CSV, computed from numbers the scan already has:
+
+| code | meaning | default cut |
+|---|---|---|
+| `neg:N` | N significant *negative* g/r differences (alerts, and forced points with e_mag <= 0.3; noise-level forced points are not counted): the source is fainter than the reference about as often as brighter, as a variable star is. A transient on a galaxy only adds flux. | N >= 3 (`STAR_NEG_MIN`) **and** N / (N + significant positive points) >= 0.15 (`STAR_NEG_FRAC`); `n_positive_gr` is in the CSV |
+| `bright:M` | latest difference magnitude brighter than any nuclear transient | m < 15 (`STAR_BRIGHT_MAG`) |
+| `colour:C` | g-r bluer than thermal emission allows (bright enough for a small error) | g-r < -1.0 and m < 19 |
+| `old:YYYY` | the ZTF name is from an earlier year than `firstmjd`. **Off by default** (`STAR_OLD_NAME = False`): an old name alone, often one spurious early alert, never moves a currently flaring object out of the main list | off |
+
+Nothing is removed from the CSV. The review page lists flagged objects in a last bin, **Likely Stellar / Variable**, with the reasons
+on each row and in a tooltip, unless the object has an AGN match (Gaia or DESI), in which case it stays in "In Likely AGN" with a
+"star flags" badge (a real AGN flare can be an old object). On the 2026-11-30 scan (183 rows), 0 of the 35 AGN-matched candidates had
+3+ negative differences and 64 of the other 148 did. `ps1_sgscore` / `ps1_dist` (the PS1 star/galaxy score and distance that the
+alert stream attaches; 0 = galaxy, 1 = star) are recorded for information only and are not used in any cut yet.
+
 ## Time budget and the default 90-day window
 
 The workflow scans the last **90 days** (`--days 90`). `--max-minutes 200` (job limit 240) is there for the first, cold-start run:

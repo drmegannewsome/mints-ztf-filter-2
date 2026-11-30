@@ -79,6 +79,9 @@
   }
   .group-header.agn { color: var(--agn); }
   .group-header.unclear { color: var(--whitetext); font-style: italic; }
+  .group-header.star { color: #e6b0aa; font-style: italic; }
+  .source-item .flags { font-size: 11.5px; color: var(--muted); font-style: italic; }
+  .source-item.active .flags { color: var(--accent); }
   .group-empty { padding: 8px 12px; font-size: 13px; color: var(--muted); font-style: italic; }
   .source-item {
     padding: 8px 12px; border-bottom: 1px solid var(--border); cursor: pointer;
@@ -348,6 +351,8 @@ let visible = [];           // what the sidebar currently lists
 let kept = [];
 let activeOid = null;
 let hasAgnColumn = false;
+let hasStarColumn = false;
+let hasIsStarColumn = false;
 let loaded = false;
 let loadError = "";
 let applied = null;         // filter values last applied
@@ -421,7 +426,8 @@ function blankCandidate(oid) {
     gaia_agn: null, gaia_agn_grade: "", gaia_agn_prob: null, gaia_agn_z: null,
     spec_checked: false, has_archival_spec: false, spec_survey: "", spec_type: "",
     spec_z: null, spec_url: "", manual: false,
-    spec_agn: null, spec_agn_why: "", host_unclear: false, host_note: ""
+    spec_agn: null, spec_agn_why: "", host_unclear: false, host_note: "",
+    likely_star: false, star_flags: "", is_star: null
   };
 }
 
@@ -445,7 +451,10 @@ function rowToCandidate(r) {
     spec_agn: parseTriBool(r.spec_agn),
     spec_agn_why: r.spec_agn_why || "",
     host_unclear: parseTriBool(r.host_unclear) === true,
-    host_note: r.host_note || ""
+    host_note: r.host_note || "",
+    likely_star: parseTriBool(r.likely_star) === true,
+    star_flags: r.star_flags || "",
+    is_star: parseTriBool(r.is_star)
   });
 }
 
@@ -476,6 +485,8 @@ async function loadCandidates() {
     if (!resp.ok) throw new Error("HTTP " + resp.status);
     const { rows, headers } = parseCsv(await resp.text());
     hasAgnColumn = headers.includes("gaia_agn");
+    hasStarColumn = headers.includes("likely_star");
+    hasIsStarColumn = headers.includes("is_star");
     candidates = rows.map(rowToCandidate);
     markAvailability(headers);
     loaded = true;
@@ -586,7 +597,15 @@ function makeSourceItem(c) {
     badge("no AGN check", "unk");
   }
   if (desiAgn(c)) badge("DESI AGN", "desi", "DESI spectrum: " + (c.spec_agn_why || "host classified as QSO"));
+  if (hasIsStarColumn && c.is_star === null && !c.manual) {
+    badge("Gaia unchecked", "unk", "The Gaia star check could not run for this object (archive or X-Match unavailable). " +
+          "It is kept and re-checked on a later scan.");
+  }
+  if (c.likely_star && !inStarBin(c)) {
+    badge("star flags", "unk", starWhy(c) + "\n(kept out of the stellar list because it has an AGN match)");
+  }
   if (c.host_unclear) item.title = c.host_note || "No usable host galaxy position (nuclear test not possible)";
+  if (inStarBin(c)) item.title = starWhy(c);
   item.appendChild(name);
 
   item.appendChild(el("div", "coords",
@@ -606,6 +625,7 @@ function makeSourceItem(c) {
     }
     item.appendChild(line);
   }
+  if (inStarBin(c)) item.appendChild(el("div", "flags", "flags: " + c.star_flags.split(/\s+/).join(" · ")));
   return item;
 }
 
@@ -633,18 +653,35 @@ function byColour(a, b) {
   return a.oid < b.oid ? -1 : a.oid > b.oid ? 1 : 0;
 }
 
-/* The three lists, in screen order. A host-unclear object always goes in its own list (the last one),
-   even when an AGN badge is also showing, because its nuclear test has no usable host. */
+/* Reasons behind the scan's star flags (likely_star / star_flags columns, see star_flags() in the scan). */
+function starWhy(c) {
+  const why = { neg: n => n + " significant negative g/r differences (a variable star, or a bad reference)",
+                bright: m => "m = " + m + ": too bright for a nuclear transient",
+                colour: v => "g−r = " + v + ": bluer than thermal emission allows",
+                old: y => "named in " + y + ": alerted years before this 'discovery'" };
+  return (c.star_flags || "").split(/\s+/).filter(Boolean).map(t => {
+    const i = t.indexOf(":"), k = t.slice(0, i), v = t.slice(i + 1);
+    return why[k] ? why[k](v) : t;
+  }).join("\n");
+}
+/* Stellar/variable flags put an object in the last list, except when it has an AGN match (a real AGN flare
+   can be an old, well-observed object, so those stay in "In Likely AGN" and just carry a badge). */
+function inStarBin(c) { return hasStarColumn && c.likely_star === true && !isLikelyAgn(c); }
+
+/* The lists, in screen order. A host-unclear object goes in its own list even when an AGN badge is also
+   showing, because its nuclear test has no usable host; a likely-stellar object goes in the last one. */
 function bins() {
   const sorted = visible.slice().sort(byColour);
-  if (!hasAgnColumn && !visible.some(c => c.host_unclear || c.spec_agn !== null)) {
+  if (!hasAgnColumn && !hasStarColumn && !visible.some(c => c.host_unclear || c.spec_agn !== null)) {
     return [{ title: "Candidates", cls: "", items: sorted }];
   }
-  return [
-    { title: "Not in Likely AGN", cls: "", items: sorted.filter(c => !c.host_unclear && !isLikelyAgn(c)) },
-    { title: "In Likely AGN", cls: "agn", items: sorted.filter(c => !c.host_unclear && isLikelyAgn(c)) },
-    { title: "Host Unclear", cls: "unclear", items: sorted.filter(c => c.host_unclear) }
+  const out = [
+    { title: "Not in Likely AGN", cls: "", items: sorted.filter(c => !inStarBin(c) && !c.host_unclear && !isLikelyAgn(c)) },
+    { title: "In Likely AGN", cls: "agn", items: sorted.filter(c => !inStarBin(c) && !c.host_unclear && isLikelyAgn(c)) },
+    { title: "Host Unclear", cls: "unclear", items: sorted.filter(c => !inStarBin(c) && c.host_unclear) }
   ];
+  if (hasStarColumn) out.push({ title: "Likely Stellar / Variable", cls: "star", items: sorted.filter(inStarBin) });
+  return out;
 }
 
 function renderSourceList() {
