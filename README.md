@@ -41,8 +41,20 @@ The scan remembers what it has decided, so each daily run only screens **new** o
 
 The workflow commits this file with `candidates.csv`. Records are dropped once an object is >100 days old.
 `--reset-state` rebuilds from scratch, `--no-state` ignores it, and `--recheck-not-blue-days N` re-screens young "not blue"
-objects that gain detections. If the settings that define a verdict change (blue threshold, epoch rules, `--no-forced`), the file
-is ignored and left untouched: run once with `--reset-state` to adopt the new settings (a cold start, about 2 hours).
+objects that gain detections. If the settings that define a verdict change (blue threshold, epoch rules, `--no-forced`, or a new
+`STATE_VERSION` after a code update), the old verdicts cannot be reused, so the run starts a new state file and saves into it as it
+goes. (Until 2026-11-30 the file was instead ignored and never overwritten until someone passed `--reset-state`; with a code update
+that meant every nightly run was a cold start whose progress was thrown away.)
+
+**A short window never shrinks the list.** `--days` only sets how far back *new* objects are looked for. Every tracked candidate
+younger than 90 days (`MAX_AGE_DAYS`) stays in `candidates.csv` however narrow the run, and gets its photometry refreshed like the
+rest (one ALeRCE photometry pull each; no nuclear / Gaia-AGN / spectrum work is repeated). So a quick `days = 14` run with
+`recheck_stars` re-checks **every** published candidate, not only the young ones, and a candidate that has stopped being blue or has
+been caught as a star still leaves the list. The log line is `Carry : N tracked candidates found by earlier scans ...`.
+
+**The stamp remembers the widest scan.** The state file keeps how far the widest-window scan got. A narrower run adds one line to
+`last_run.txt`, e.g. `WIDEST SCAN (90 d, 2026-11-29): 6,712 of 16,410 objects not yet screened` (or `all N objects screened`), so
+the review page still shows how complete the wide net is.
 
 ## What a candidate must satisfy
 
@@ -106,7 +118,7 @@ already has. The scan passes those positions in, so the nuclear stage makes no A
 A reference whose centre is >5" away with an error >=3" is skipped too (see Host Unclear). A reference that errors is skipped and recorded; if nothing has a host and any reference errored, the object is a service error (retried later, not
 cached as "no host"). Only when every reference answered and none has a host is it "no host". `nuclear_ref` and `host_type` (Tractor morphology, e.g.
 PSF/REX/SER) are saved per object and in the CSV. `--no-legacy-survey` restores the PS1-then-SDSS behaviour.
-The state version is now 4 (host-unclear records carry their full row): run once with `--reset-state`. A Gaia query that still fails after its 2 attempts leaves the object in (kept and retried next run, never banked as "not a star").
+The state version is now 4 (host-unclear records carry their full row): the first run after the update starts a new state file by itself. A Gaia query that still fails after its 2 attempts leaves the object in (kept and retried next run, never banked as "not a star").
 
 `python ls_reference.py --smoke` checks the service and column names; `python ls_reference.py --at RA DEC` diagnoses one position;
 `python compare_references.py --from-state state/scan_state.json [--status nohost]` compares the old and Tractor references on the same detections.

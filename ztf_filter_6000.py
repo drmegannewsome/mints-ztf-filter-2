@@ -359,6 +359,7 @@ def _get_client():
 
 _T0 = time.monotonic()
 _PARTIAL = []          # one note per stage that was cut short by its time budget
+_COVERAGE_NOTE = []    # set by run_scan when this run's window is narrower than the widest earlier scan
 
 
 def _stage(msg):
@@ -1415,6 +1416,7 @@ class ScanState:
         self.rec = {}
         self.gaia = {}               # oid -> [is_star(0/1), firstmjd, pm_sig, plx_sig]; positions never move
         self.readonly = False        # True: use nothing from disk AND never overwrite it
+        self.coverage = {}           # progress of the widest-window scan: {days, t, n, undecided}
 
     @classmethod
     def load(cls, path, params, reset=False):
@@ -1441,12 +1443,17 @@ class ScanState:
             migrated = len(recs) - len(keep)
             doc["records"], doc["version"] = keep, STATE_VERSION
         if doc.get("version") != STATE_VERSION or doc.get("params") != params:
-            st.readonly = True
-            _stage(f"State    : {path} was built with different settings "
-                   f"({doc.get('params')} vs {params}); ignoring it and NOT overwriting it")
+            # The verdicts in the file were made under other rules, so none of them can be reused. Starting
+            # empty here (and saving as the run goes) is what lets the work of every run accumulate; the old
+            # behaviour -- ignore the file and never overwrite it -- made every run a cold start until someone
+            # remembered to pass --reset-state, and no run's progress was ever banked.
+            _stage(f"State    : {path} was built with different settings or an older version "
+                   f"(v{doc.get('version')} {doc.get('params')} vs v{STATE_VERSION} {params}); "
+                   f"its verdicts cannot be reused, so this run starts a new state file")
             return st
         st.rec = doc.get("records", {})
         st.gaia = doc.get("gaia", {})
+        st.coverage = doc.get("coverage", {}) or {}
         _stage(f"State    : loaded {len(st.rec)} object verdicts and {len(st.gaia)} Gaia star checks from {path}"
                + (f" (dropped {migrated} old 'no host' verdicts that may have been service errors)" if migrated else ""))
         return st
@@ -1463,8 +1470,8 @@ class ScanState:
                  for o in sorted(self.rec)]
         glines = [f'{json.dumps(o)}:{json.dumps(self.gaia[o], separators=(",", ":"))}'
                   for o in sorted(self.gaia)]
-        head = '{"version":%d,"params":%s,"records":{\n' % (
-            STATE_VERSION, json.dumps(self.params, sort_keys=True))
+        head = '{"version":%d,"params":%s,"coverage":%s,"records":{\n' % (
+            STATE_VERSION, json.dumps(self.params, sort_keys=True), json.dumps(self.coverage, sort_keys=True))
         tmp = self.path + ".tmp"
         with open(tmp, "w") as fh:
             fh.write(head + ",\n".join(lines) + '\n},"gaia":{\n' + ",\n".join(glines) + "\n}}\n")
@@ -1482,6 +1489,24 @@ class ScanState:
         if not s.get("host_unclear") and (s.get("nuclear_sigma") is None or s["nuclear_sigma"] > sigma_max):
             row = {k: row.get(k) for k in ("is_nuclear", "nuclear_pvalue", "nuclear_sigma", "nuclear_ref")}
         self.mark(s["oid"], "nuc", s.get("ndet"), s.get("firstmjd"), now_mjd, c=_clean(row))
+
+    def carried(self, now_mjd, window_days, skip, sigma_max, horizon_days=MAX_AGE_DAYS):
+        """Tracked candidates that are OLDER than this run's discovery window but not older than
+        `horizon_days`. A run with a short window (a quick star re-check, say) must not shrink the
+        published list: these stay in it and get their photometry refreshed like the rest.
+        `skip` = oids the run already knows about (in the window)."""
+        out = []
+        for o, r in self.rec.items():
+            if r.get("s") != "nuc" or o in skip:
+                continue
+            fm = r.get("fm")
+            if fm is None or not (now_mjd - horizon_days <= fm < now_mjd - window_days):
+                continue
+            c = r.get("c") or {}
+            sg = c.get("nuclear_sigma")
+            if "oid" in c and (c.get("host_unclear") or (sg is not None and sg <= sigma_max)):
+                out.append(o)
+        return out
 
     def plan(self, oids, meta, now_mjd, sigma_max, recheck_not_blue_days=0):
         """Split today's survivors into `work` (never decided, or worth another look)
@@ -1603,6 +1628,23 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
         oids = [o for (o, _ra, _dec) in positions]
         default_star = None
     state.save(now_mjd)          # checkpoint: Gaia star verdicts are banked
+
+    # Candidates found by an earlier, wider scan stay in the list even when today's window is narrower.
+    _COVERAGE_NOTE.clear()
+    in_window = list(oids)
+    carried = state.carried(now_mjd, days, set(meta), sigma_max)
+    if reject_stars:
+        carried = [o for o in carried if not (o in state.gaia and state.gaia[o][0])]
+    for o in carried:
+        r = state.rec[o]
+        meta[o] = (r.get("fm"), float(r["nd"]) if r.get("nd") is not None else float("nan"))
+        if reject_stars and o in state.gaia:
+            flag, _fm, pm, plx = state.gaia[o]
+            star_map[o] = (bool(flag), {"pm_sig": pm, "plx_sig": plx})
+        oids.append(o)
+    if carried:
+        _stage(f"Carry    : {len(carried)} tracked candidates found by earlier scans are older than this "
+               f"{days:g}-day window; kept in the list and refreshed")
 
     def newest_first(o):
         fm = meta.get(o, (np.nan, np.nan))[0]
@@ -1813,6 +1855,19 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
     for s in finalists:                                # bank the AGN / spectrum results
         if s.get("nuclear_sigma") is not None or s.get("host_unclear"):
             state.put_candidate(s, now_mjd, sigma_max)
+
+    # Remember how far the widest scan got, so a later narrow run can still say so in the stamp.
+    n_undecided = sum(1 for o in in_window if o not in state.rec)
+    prev, cur = state.coverage, {"days": float(days), "t": round(float(now_mjd), 2),
+                                 "n": len(in_window), "undecided": n_undecided}
+    if not prev or days >= prev.get("days", 0) or now_mjd - prev.get("t", 0) > 7:
+        state.coverage = cur
+    elif prev.get("n"):
+        when = Time(prev["t"], format="mjd").iso[:10]
+        _COVERAGE_NOTE.append(
+            f"WIDEST SCAN ({prev['days']:g} d, {when}): "
+            + (f"{prev['undecided']:,} of {prev['n']:,} objects not yet screened" if prev.get("undecided")
+               else f"all {prev['n']:,} objects screened"))
     state.save(now_mjd)
 
     if plotdir and finalists:
@@ -2013,9 +2068,10 @@ if __name__ == "__main__":
             else:
                 table.to_csv(args.out, index=False)
                 print(f"\nwrote {len(table)} row(s) -> {args.out}")
-                if _PARTIAL:
+                notes = (["PARTIAL SCAN (time budget): " + "; ".join(_PARTIAL)] if _PARTIAL else []) + _COVERAGE_NOTE
+                if notes:
                     with open("scan_partial.txt", "w") as fh:
-                        fh.write("PARTIAL SCAN (time budget): " + "; ".join(_PARTIAL) + "\n")
+                        fh.write("\n".join(notes) + "\n")
         if _PARTIAL:
             # Abandoned worker threads may still be blocked in a network call and
             # would keep the interpreter from exiting; leave without joining them.
