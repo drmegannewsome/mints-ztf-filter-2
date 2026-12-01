@@ -1,4 +1,4 @@
-2026-12-01T02:09:34Z
-days=90 min_ndet=4 sigma_max=2.4477 rising=false recheck_stars=false reset_state=false
+2026-12-01T03:39:27Z
+days=14 min_ndet=4 sigma_max=2.4477 rising=false recheck_stars=false reset_state=false
 scan step: success
-PARTIAL SCAN (time budget): photometry: 2866 of 9622 unfinished
+WIDEST SCAN (90 d, 2026-12-01): 2,873 of 16,221 objects not yet screened
