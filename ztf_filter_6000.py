@@ -120,6 +120,10 @@ except Exception:
 from astroquery.gaia import Gaia
 from iinuclear.utils import (get_data, get_galaxy_center, check_nuclear, query_panstarrs,
                              query_sdss, calc_separations)
+try:                                  # TNS check of the final candidates (see tns_check.py)
+    import tns_check as _TNS
+except Exception:                     # missing/broken module: the scan runs without that step
+    _TNS = None
 try:                                  # Legacy Survey Tractor host positions (see ls_reference.py)
     import ls_reference as _LS
 except Exception:                     # missing/broken module: the scan still runs on PS1/SDSS
@@ -879,6 +883,15 @@ def measure_rise(epochs):
             "delta_mag": lmag - pmag, "is_rising": lmag < pmag}
 
 
+def _last_detection_mjd(bands):
+    """MJD of the most recent g/r point the scan kept (an alert, or a forced point with e_mag <= FORCED_MAX_MAGERR,
+    positive differences only): when ZTF last saw this source brighter than its reference. Used by the review page's
+    'Window for latest data points'; the scan itself never filters on it."""
+    m = np.concatenate([np.asarray(bands[FID_G][0], float), np.asarray(bands[FID_R][0], float)])
+    m = m[np.isfinite(m)]
+    return round(float(m.max()), 3) if len(m) else None
+
+
 def screen_photometry(oid, client, use_forced=True, debug_forced=False):
     """Stage 2/3 per object. Returns a result dict, or None if too few epochs."""
     bands, ra0, dec0, (ras, decs) = get_difference_photometry(
@@ -888,6 +901,7 @@ def screen_photometry(oid, client, use_forced=True, debug_forced=False):
         return None
     out = {"oid": oid, "ztf_name": oid, "ra": ra0, "dec": dec0,
            "n_matched_epochs": len(epochs), "_bands": bands, "_epochs": epochs,
+           "last_mjd": _last_detection_mjd(bands),
            "n_alert_g": bands["counts"]["alert_g"], "n_alert_r": bands["counts"]["alert_r"],
            "n_alert_i": bands["counts"]["alert_i"], "n_forced_gr": bands["counts"]["forced_gr"],
            "n_negative_gr": bands["counts"]["negative_gr"], "n_positive_gr": bands["counts"]["positive_gr"],
@@ -1719,6 +1733,8 @@ class ScanState:
             elif st == "red":
                 young = bool(np.isfinite(fm)) and (now_mjd - fm) < recheck_not_blue_days
                 work.append(oid) if (recheck_not_blue_days > 0 and young and grew) else skip("not blue")
+            elif st == "sn":
+                skip("classified SN on TNS")
             elif st == "nohost":
                 work.append(oid) if r.get("n", 0) < NUC_MAX_ATTEMPTS else skip("no host (parked)")
             elif st == "nuc":
@@ -1741,8 +1757,12 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
              check_spectra=True, spec_vac=None, spec_radius=SPEC_MATCH_RADIUS_ARCSEC,
              max_minutes=0, plotdir=None, client=None,
              state_path=None, reset_state=False, recheck_not_blue_days=0, legacy_survey=True,
-             recheck_stars=False):
-    """recheck_stars: also re-run the one-by-one Gaia archive star check on EVERY candidate that is about
+             recheck_stars=False, check_tns=True, tns_removed_path=None):
+    """check_tns: last elimination step, on the candidates about to be published only: any that TNS lists with a
+    classification containing "SN" is removed (needs the TNS_API_KEY / TNS_BOT_ID / TNS_BOT_NAME environment variables;
+    without them, or if TNS cannot be reached, nothing is removed and the run says so). tns_removed_path: csv of every
+    object removed this way (kept in the state file, so it accumulates).
+    recheck_stars: also re-run the one-by-one Gaia archive star check on EVERY candidate that is about
     to be published, ignoring the cached verdicts (default off; see Stage 4b).
     legacy_survey: use the Legacy Survey Tractor host position first (then PS1, then SDSS as the
     last resort); False = PS1 then SDSS only.
@@ -2023,6 +2043,12 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
         finalists = [s for s in finalists if s["is_rising"]]
         print(f"         rising  : {len(finalists)} of those are also rising")
 
+    # Stage 4c: known supernovae (TNS). Last elimination, applied only to what would be published.
+    if check_tns and finalists:
+        finalists = _tns_eliminate(finalists, state, now_mjd)
+    if tns_removed_path:
+        _write_tns_removed(state, tns_removed_path)
+
     # Stage 5: Gaia AGN annotation -- informational only; reuse cached results.
     for s in finalists:
         s.setdefault("gaia_agn", None)
@@ -2082,6 +2108,52 @@ def run_scan(days=MAX_AGE_DAYS, min_ndet=MIN_DETECTIONS, max_objects=None,
     return finalists
 
 
+def _tns_eliminate(finalists, state, now_mjd):
+    """Remove candidates that TNS lists as classified supernovae (type contains "SN"). Fails open: no credentials, no
+    network, or any error leaves every candidate in and puts a line in the run stamp. Removed objects are recorded in
+    the state file (status "sn"), so later runs skip them without asking TNS again."""
+    if _TNS is None:
+        _stage("Stage 4c TNS     : tns_check.py not found; known supernovae are NOT removed this run")
+        _COVERAGE_NOTE.append("TNS CHECK SKIPPED: tns_check.py missing")
+        return finalists
+    cands = [{"oid": s["oid"], "ra": s.get("ra"), "dec": s.get("dec"), "firstmjd": s.get("firstmjd")} for s in finalists]
+    try:
+        hits, status, n_left = _TNS.check(cands)
+    except Exception as exc:
+        hits, status, n_left = {}, f"failed: {type(exc).__name__}: {str(exc)[:160]}", len(cands)
+    if status == "no_credentials":
+        _stage("Stage 4c TNS     : no TNS_API_KEY / TNS_BOT_ID / TNS_BOT_NAME in the environment; known supernovae are NOT removed this run")
+        _COVERAGE_NOTE.append("TNS CHECK SKIPPED: no credentials")
+        return finalists
+    if status.startswith("failed"):
+        _stage(f"Stage 4c TNS     : could not check ({status[8:]}); known supernovae are NOT removed this run")
+        _COVERAGE_NOTE.append("TNS CHECK FAILED: known supernovae not removed")
+        return finalists
+    by_oid = {s["oid"]: s for s in finalists}
+    for oid, h in sorted(hits.items()):
+        s = by_oid[oid]
+        state.mark(oid, "sn", s.get("ndet"), s.get("firstmjd"), now_mjd, tns=h["tns_name"], tt=h["tns_type"],
+                   by=h["by"], sep=None if h["sep_arcsec"] is None else round(h["sep_arcsec"], 2))
+        away = "" if h["sep_arcsec"] is None else ", %.1f arcsec away" % h["sep_arcsec"]
+        print(f"         TNS     : removed {oid}: {h['tns_name']} classified {h['tns_type']!r} (matched by {h['by']}{away})")
+    _stage(f"Stage 4c TNS     : {len(hits)} of {len(finalists)} candidates are classified SNe on TNS and were removed "
+           f"[{status}]" + (f"; {n_left} not checked" if n_left else ""))
+    if n_left:
+        _COVERAGE_NOTE.append(f"TNS CHECK PARTIAL: {n_left} candidates not checked")
+    return [s for s in finalists if s["oid"] not in hits]
+
+
+def _write_tns_removed(state, path):
+    rows = [{"oid": o, "tns_name": r.get("tns"), "tns_type": r.get("tt"), "matched_by": r.get("by"),
+             "sep_arcsec": r.get("sep"), "firstmjd": r.get("fm"), "removed_mjd": r.get("chk")}
+            for o, r in sorted(state.rec.items()) if r.get("s") == "sn"]
+    cols = ["oid", "tns_name", "tns_type", "matched_by", "sep_arcsec", "firstmjd", "removed_mjd"]
+    try:
+        pd.DataFrame(rows, columns=cols).to_csv(path, index=False)
+    except Exception as exc:
+        print(f"    [could not write {path}: {exc}]")
+
+
 def star_flags(row):
     """Why an object looks like a star / variable rather than a new nuclear transient, from numbers the scan
     already has (no catalogue, so it works when Gaia is down). Returns short codes, empty = nothing suspicious:
@@ -2122,7 +2194,7 @@ def star_flags(row):
 def results_table(finalists):
     # latest_mag = combined g/r *difference-image* magnitude of the latest matched
     # epoch (the review page's "latest epoch brighter than" cut).
-    cols = ["oid", "ra", "dec", "firstmjd", "ndet", "n_matched_epochs",
+    cols = ["oid", "ra", "dec", "firstmjd", "last_mjd", "ndet", "n_matched_epochs",
             "n_alert_g", "n_alert_r", "n_alert_i", "n_forced_gr", "n_negative_gr", "n_positive_gr", "gr_color", "is_blue",
             "is_rising", "delta_mag", "latest_mag", "is_star", "gaia_via", "gaia_pm_sig", "gaia_plx_sig",
             "nuclear_sigma", "nuclear_pvalue", "is_nuclear", "nuclear_ref", "host_type", "host_err", "host_sep",
@@ -2259,6 +2331,9 @@ if __name__ == "__main__":
     p.add_argument("--recheck-stars", action="store_true",
                    help="re-run the one-by-one Gaia archive star check on every candidate about to be published, "
                         "ignoring cached verdicts (default off; for a manual run after Gaia errors)")
+    p.add_argument("--no-tns", action="store_true",
+                   help="do not remove candidates that TNS lists as classified supernovae (default: remove them; "
+                        "needs TNS_API_KEY / TNS_BOT_ID / TNS_BOT_NAME in the environment)")
     p.add_argument("--no-legacy-survey", action="store_true",
                    help="do not use Legacy Survey Tractor host positions (PS1, then SDSS only)")
     p.add_argument("--recheck-not-blue-days", type=float, default=0,
@@ -2295,7 +2370,9 @@ if __name__ == "__main__":
                              reset_state=args.reset_state,
                              recheck_not_blue_days=args.recheck_not_blue_days,
                              legacy_survey=not args.no_legacy_survey,
-                             recheck_stars=args.recheck_stars)
+                             recheck_stars=args.recheck_stars, check_tns=not args.no_tns,
+                             tns_removed_path=(os.path.join(os.path.dirname(os.path.abspath(args.out)), "tns_removed.csv")
+                                               if args.out and not args.no_state else None))
         if args.max_minutes:
             import faulthandler
             faulthandler.cancel_dump_traceback_later()

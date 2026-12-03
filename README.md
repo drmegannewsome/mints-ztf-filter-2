@@ -72,6 +72,7 @@ the review page still shows how complete the wide net is.
   2.45 = 0.05, 3 = 0.011. There is no separate p-value cut; `is_nuclear` / `nuclear_pvalue` are iinuclear's p > 0.05 flag and the
   p-value (a row kept with `--sigma-max 3` can show `is_nuclear = False`).
 * **Not a star** (Gaia, below) and not a CV/Nova. Spectra, Gaia-AGN, host type: informational only.
+* **Not a classified supernova on TNS** (last step, "Stage 4c", below).
 * **Host Unclear:** an object with no usable host in any reference is *not* dropped. It is kept as a candidate with `host_unclear = True`,
   a blank `nuclear_sigma` and the reason in `host_note`, goes through the Gaia, AGN and spectrum stages like the rest, and the GUI lists it in
   its own "Host Unclear" bin below "In Likely AGN" (an object that is host-unclear and also AGN-matched stays in Host Unclear; its AGN badge
@@ -118,6 +119,31 @@ on each row and in a tooltip, unless the object has an AGN match (Gaia or DESI),
 "star flags" badge (a real AGN flare can be an old object). On the 2026-11-30 scan (183 rows), 0 of the 35 AGN-matched candidates had
 3+ negative differences and 64 of the other 148 did. `ps1_sgscore` / `ps1_dist` (the PS1 star/galaxy score and distance that the
 alert stream attaches; 0 = galaxy, 1 = star) are recorded for information only and are not used in any cut yet.
+
+## Known supernovae: the TNS check (`tns_check.py`)
+
+The last elimination step runs only on the candidates that survived everything else (a day's worth, once the 90-day backlog is done):
+any candidate that the Transient Name Server lists with a **classification containing "SN"** (SN Ia, SN IIn, SN Ic-BL, ... and also
+SLSN-I / SLSN-II, which contain it) is removed. TDE, AGN, Nova, CV, LBV, FBOT, "Other" and unclassified AT objects are never removed. Matching is by ZTF
+name (it appears among the TNS object's internal names) or by position within 3" (`MATCH_ARCSEC`), **and** the TNS object must have been discovered no more than 100 days
+before the candidate's first detection (`MAX_PRIOR_DAYS`; `None` switches it off). That guard is there so that an old supernova
+at the same nucleus does not remove a new flare there. Removed objects are banked in the state file as `sn` (later runs skip them
+without asking TNS) and listed, with the TNS name, type and how they matched, in **`docs/tns_removed.csv`** so you can audit them.
+
+It uses the daily public TNS object list (one download per run, matched locally), and falls back to a few throttled API cone searches
+if the download fails. It needs a TNS *bot*: create one on wis-tns.org, then add three GitHub Actions secrets,
+`TNS_API_KEY`, `TNS_BOT_ID`, `TNS_BOT_NAME` (the workflow passes them to the scan). **It never removes anything on a failure**:
+no credentials, no network, or a changed file format leave every candidate in, and `docs/last_run.txt` says `TNS CHECK SKIPPED` /
+`FAILED`. `python tns_check.py --smoke` (with the three variables set locally) tests the download and parsing;
+`python tns_check.py --at RA DEC` checks one position; `--no-tns` switches the step off for a run.
+
+## Review page filters
+
+* **Window for latest data points (days):** keeps objects whose most recent ZTF g/r detection (`last_mjd` in the CSV: the newest alert or
+  significant forced point the scan kept, positive differences only) is within this many days of *today*, whatever the discovery date. The scan
+  itself is unchanged: it still looks back as far as its `--days`. A row with no `last_mjd` (an older CSV, or a last-known row) is never hidden by it.
+  Default 30.
+* **Nuclear tolerance:** defaults to 2.4477, the scan's own cut. The GUI can only tighten what the scan kept.
 
 ## Time budget and the default 90-day window
 

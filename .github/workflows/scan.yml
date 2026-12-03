@@ -117,6 +117,12 @@ jobs:
           MAX_OBJECTS: ${{ inputs.max_objects || ''    }}
           RECHECK_STARS: ${{ inputs.recheck_stars || 'false' }}
           RESET_STATE:   ${{ inputs.reset_state   || 'false' }}
+          # TNS bot credentials for the final "already classified as a supernova?" check (tns_check.py).
+          # Add all three under Settings -> Secrets and variables -> Actions. Without them the scan still runs,
+          # skips that check and says so in docs/last_run.txt.
+          TNS_API_KEY:   ${{ secrets.TNS_API_KEY }}
+          TNS_BOT_ID:    ${{ secrets.TNS_BOT_ID }}
+          TNS_BOT_NAME:  ${{ secrets.TNS_BOT_NAME }}
         run: |
           set -euo pipefail
           ARGS=(--days "$DAYS"
@@ -156,6 +162,7 @@ jobs:
           path: |
             docs/candidates.csv
             docs/last_run.txt
+            docs/tns_removed.csv
             state/scan_state.json
           retention-days: 14
           if-no-files-found: ignore
@@ -166,6 +173,7 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add docs/candidates.csv docs/last_run.txt
+          if [ -f docs/tns_removed.csv ]; then git add docs/tns_removed.csv; fi
           if [ -f state/scan_state.json ]; then git add state/scan_state.json; fi
           git diff --staged --quiet || git commit -m "Automated ZTF scan $(date -u +%F)"
           # These files are regenerated in full each run, so if someone else pushed meanwhile,

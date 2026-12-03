@@ -234,9 +234,9 @@
   <div class="right">
 
     <div class="filterbar" id="filterBar">
-      <div class="f" id="field-days">
-        <label for="days" title="Keep objects whose first detection occurred within this many days from now. The nightly scan only reaches back as far as the window it was run with (see 'Last scan').">Discovery window (days)</label>
-        <input id="days" class="box" type="number" min="1" max="3650" step="1">
+      <div class="f" id="field-last_days">
+        <label for="last_days" title="Keep objects whose most recent ZTF g/r detection (alert or forced photometry) was within this many days of today, whatever their discovery date. The scan itself looks back as far as the window it was run with (see 'Last scan'); this only filters what is shown. Rows that lack a latest-detection date (older scan files) are never hidden by it.">Window for latest data points (days)</label>
+        <input id="last_days" class="box" type="number" min="1" max="3650" step="1">
       </div>
       <div class="f" id="field-min_ndet">
         <label for="min_ndet" title="Minimum total alert count.">Min. detections</label>
@@ -336,7 +336,7 @@
 <script>
 "use strict";
 
-const DEFAULTS = { days: 60, min_ndet: 4, sigma_max: 1.0, max_mag: null, rising: false };
+const DEFAULTS = { last_days: 30, min_ndet: 4, sigma_max: 2.4477, max_mag: null, rising: false };   /* sigma_max = the scan's own cut (iinuclear p > 0.05) */
 const HOST_SPEC_OPTIONS = ["None", "SDSS", "DESI", "Other"];
 const COMMENT_MAX = 1000;
 const ALERCE_API = "https://api.alerce.online/ztf/v1/objects/";
@@ -357,7 +357,7 @@ let loaded = false;
 let loadError = "";
 let applied = null;         // filter values last applied
 let lsZoom = 16;
-let available = { days: false, min_ndet: false, sigma_max: false, max_mag: false, rising: false };
+let available = { last_days: false, min_ndet: false, sigma_max: false, max_mag: false, rising: false };
 
 const $ = id => document.getElementById(id);
 function el(tag, cls, text) {
@@ -421,7 +421,7 @@ function fmtZ(z) { return String(Number(z.toFixed(5))); }
 
 function blankCandidate(oid) {
   return {
-    oid, ra: null, dec: null, firstmjd: null, ndet: null, gr_color: null,
+    oid, ra: null, dec: null, firstmjd: null, last_mjd: null, ndet: null, gr_color: null,
     nuclear_sigma: null, latest_mag: null, is_rising: null,
     gaia_agn: null, gaia_agn_grade: "", gaia_agn_prob: null, gaia_agn_z: null,
     spec_checked: false, has_archival_spec: false, spec_survey: "", spec_type: "",
@@ -434,7 +434,7 @@ function blankCandidate(oid) {
 function rowToCandidate(r) {
   return Object.assign(blankCandidate(r.oid), {
     ra: num(r.ra), dec: num(r.dec),
-    firstmjd: num(r.firstmjd), ndet: num(r.ndet),
+    firstmjd: num(r.firstmjd), last_mjd: num(r.last_mjd), ndet: num(r.ndet),
     gr_color: num(r.gr_color), nuclear_sigma: num(r.nuclear_sigma),
     latest_mag: num(r.latest_mag),
     is_rising: parseTriBool(r.is_rising),
@@ -466,7 +466,7 @@ function findCand(oid) {
 
 function markAvailability(headers) {
   available = {
-    days: headers.includes("firstmjd"),
+    last_days: headers.includes("last_mjd"),
     min_ndet: headers.includes("ndet"),
     sigma_max: headers.includes("nuclear_sigma"),
     max_mag: headers.includes("latest_mag"),
@@ -515,12 +515,12 @@ function loadStamp() {
 /* ---------------------------------------------------------------- filters */
 
 function readParams() {
-  const days = parseFloat($("days").value);
+  const days = parseFloat($("last_days").value);
   const nd = parseInt($("min_ndet").value, 10);
   const sg = parseFloat($("sigma_max").value);
   const mg = parseFloat($("max_mag").value);
   return {
-    days: isFinite(days) && days > 0 ? days : DEFAULTS.days,
+    last_days: isFinite(days) && days > 0 ? days : DEFAULTS.last_days,
     min_ndet: isFinite(nd) && nd > 0 ? nd : DEFAULTS.min_ndet,
     sigma_max: isFinite(sg) && sg > 0 ? sg : DEFAULTS.sigma_max,
     max_mag: isFinite(mg) ? mg : null,
@@ -529,7 +529,7 @@ function readParams() {
 }
 
 function setControls(p) {
-  $("days").value = p.days;
+  $("last_days").value = p.last_days;
   $("min_ndet").value = p.min_ndet;
   $("sigma_max").value = p.sigma_max;
   $("max_mag").value = p.max_mag === null ? "" : p.max_mag;
@@ -541,7 +541,7 @@ function nowMjd() { return Date.now() / 86400000 + 40587; }   /* Unix epoch = MJ
 /* A row with no value for a column is never dropped by that column's filter. */
 function passes(c, p) {
   if (available.sigma_max && c.nuclear_sigma !== null && c.nuclear_sigma > p.sigma_max) return false;
-  if (available.days && c.firstmjd !== null && c.firstmjd < nowMjd() - p.days) return false;
+  if (available.last_days && c.last_mjd !== null && c.last_mjd < nowMjd() - p.last_days) return false;
   if (available.min_ndet && c.ndet !== null && c.ndet < p.min_ndet) return false;
   if (available.rising && p.rising && c.is_rising !== true) return false;
   if (available.max_mag && p.max_mag !== null && c.latest_mag !== null && c.latest_mag > p.max_mag) return false;
@@ -694,7 +694,7 @@ function renderSourceList() {
   if (visible.length === 0) {
     list.appendChild(el("div", "empty-msg", candidates.length === 0
       ? "The latest scan found no candidates. You can still add a target by name above."
-      : "No candidates pass these filters. Try widening the discovery window, lowering the " +
+      : "No candidates pass these filters. Try widening the latest-data-point window, lowering the " +
         "minimum detection count, loosening the nuclear tolerance or raising the magnitude limit, " +
         "then press Apply."));
     return;
@@ -762,6 +762,7 @@ async function addTarget() {
     obj.ra = num(j.meanra !== undefined ? j.meanra : j.ra);
     obj.dec = num(j.meandec !== undefined ? j.meandec : j.dec);
     obj.firstmjd = num(j.firstmjd);
+    obj.last_mjd = num(j.lastmjd);
     obj.ndet = num(j.ndet);
     if (obj.ra === null || obj.dec === null) note = "ALeRCE returned no coordinates, so there is no Legacy Survey view.";
   } catch (e) {
@@ -1049,7 +1050,7 @@ document.addEventListener("keydown", e => {
 
 /* ------------------------------------------------------------------ init */
 
-["days", "min_ndet", "sigma_max", "max_mag"].forEach(id => {
+["last_days", "min_ndet", "sigma_max", "max_mag"].forEach(id => {
   $(id).addEventListener("input", refreshDirty);
   $(id).addEventListener("keydown", e => { if (e.key === "Enter") applyFilters(); });
 });
