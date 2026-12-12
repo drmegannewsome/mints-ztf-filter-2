@@ -1,4 +1,4 @@
-2026-12-11T07:16:15Z
+2026-12-12T06:54:36Z
 days=90 min_ndet=4 sigma_max=2.4477 rising=false recheck_stars=false reset_state=false
 scan step: success
 TNS CHECK FAILED: known supernovae not removed
